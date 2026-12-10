@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cloudflare-upload",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-04-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/files/*"]
+  },
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "r2-uploads","preview_bucket_name": "r2-uploads"
+    }
+  ],
+  "vars": {
+    "PUBLIC_BUCKET_URL": "https://pub-14f9634923424ddb9677447687e15ac5.r2.dev",
+    "PRIVATE_FILES": "false"
+  }
+}

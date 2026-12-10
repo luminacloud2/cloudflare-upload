@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>R2 Vault — Cloudflare Workers Bulk &amp; Large File Uploader</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 16V4m0 0-4 4m4-4 4 4" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div>
+            <h1>R2 Vault</h1>
+            <p class="subtitle">Large Multipart &amp; Bulk Folder Uploader on Cloudflare Workers</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <span id="bucket-status-pill" class="pill pill-neutral">Checking R2...</span>
+          <button id="auth-status-btn" class="pill pill-neutral" type="button">Auth</button>
+          <button id="settings-toggle-btn" class="btn btn-ghost" type="button">
+            Settings
+          </button>
+        </div>
+      </header>
+
+      <section id="setup-warning" class="banner banner-warn hidden">
+        <div>
+          <strong>R2 Bucket Not Bound:</strong> Bind an R2 bucket named <code>BUCKET</code> in
+          <code>wrangler.jsonc</code> or in your Cloudflare Dashboard (Worker &rarr; Settings &rarr; Bindings) and redeploy.
+        </div>
+      </section>
+
+      <section id="settings-drawer" class="card settings-card hidden">
+        <div class="card-header">
+          <h2>Upload &amp; Link Settings</h2>
+          <button id="settings-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+        </div>
+        <div class="settings-grid">
+          <label class="field">
+            <span>Custom Public Base URL (optional CDN / <code>r2.dev</code> URL)</span>
+            <input
+              id="custom-base-url-input"
+              type="url"
+              placeholder="https://cdn.example.com (leave empty to use Worker /files/ URL)"
+            />
+            <small>Overrides the domain used when copying file links. Saved in your browser.</small>
+          </label>
+          <label class="field">
+            <span>Parallel File Uploads</span>
+            <select id="concurrency-select">
+              <option value="2">2 concurrent files</option>
+              <option value="4" selected>4 concurrent files (Recommended)</option>
+              <option value="6">6 concurrent files</option>
+              <option value="8">8 concurrent files</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Multipart Chunk Size (for files &ge; 10 MB)</span>
+            <select id="chunk-size-select">
+              <option value="10485760" selected>10 MB chunks (Best compatibility)</option>
+              <option value="20971520">20 MB chunks (Fast networks)</option>
+              <option value="41943040">40 MB chunks (Very large files)</option>
+              <option value="83886080">80 MB chunks (Max Worker speed)</option>
+            </select>
+          </label>
+        </div>
+      </section>
+
+      <main class="main-grid">
+        <!-- Upload Card -->
+        <section class="card upload-card">
+          <div class="card-header">
+            <div>
+              <h2>Upload Files &amp; Folders</h2>
+              <p class="muted">Supports multi-GB multipart uploads, nested folders, pause/resume &amp; auto-retries</p>
+            </div>
+          </div>
+
+          <div class="upload-options-bar">
+            <label class="field inline-field prefix-field">
+              <span>Target Folder Prefix</span>
+              <div class="input-with-btn">
+                <input
+                  id="target-prefix-input"
+                  type="text"
+                  placeholder="e.g. media/2026 (empty = bucket root)"
+                />
+                <button id="sync-explorer-prefix-btn" class="btn btn-ghost btn-sm" type="button" title="Use current Explorer folder">
+                  Use Current
+                </button>
+              </div>
+            </label>
+
+            <label class="field inline-field">
+              <span>If File Exists</span>
+              <select id="conflict-select">
+                <option value="overwrite" selected>Overwrite</option>
+                <option value="rename">Auto-rename (1)</option>
+                <option value="skip">Skip existing</option>
+              </select>
+            </label>
+
+            <label class="checkbox-field">
+              <input id="preserve-folders-checkbox" type="checkbox" checked />
+              <span>Keep folder structure</span>
+            </label>
+          </div>
+
+          <div id="drop-zone" class="drop-zone" tabindex="0">
+            <div class="drop-zone-content">
+              <div class="drop-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <path d="M3 15a4 4 0 0 0 4 4h10a4 4 0 0 0 1-7.87A5.5 5.5 0 0 0 7.1 9.5 4 4 0 0 0 3 15Z" />
+                  <path d="M12 11v6m0-6-2.5 2.5M12 11l2.5 2.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </div>
+              <p class="drop-title">Drag &amp; drop files or entire folders here</p>
+              <p class="drop-subtitle">
+                Files &ge; 10 MB automatically stream via R2 Multipart Upload (no Worker size limit)
+              </p>
+              <div class="drop-buttons">
+                <button id="select-files-btn" class="btn btn-primary" type="button">
+                  Select Files
+                </button>
+                <button id="select-folder-btn" class="btn btn-secondary" type="button">
+                  Select Folder
+                </button>
+              </div>
+            </div>
+            <input id="file-input" type="file" multiple class="hidden" />
+            <input id="folder-input" type="file" webkitdirectory directory multiple class="hidden" />
+          </div>
+
+          <!-- Global Queue Summary -->
+          <div id="queue-summary" class="queue-summary hidden">
+            <div class="summary-top">
+              <div class="summary-stats">
+                <span id="summary-counts">0 / 0 files</span>
+                <span class="dot">&bull;</span>
+                <span id="summary-bytes">0 B / 0 B</span>
+                <span class="dot">&bull;</span>
+                <span id="summary-speed">0 B/s</span>
+                <span class="dot">&bull;</span>
+                <span id="summary-eta">ETA --</span>
+              </div>
+              <div class="summary-actions">
+                <button id="pause-all-btn" class="btn btn-ghost btn-sm" type="button">Pause All</button>
+                <button id="resume-all-btn" class="btn btn-ghost btn-sm hidden" type="button">Resume All</button>
+                <button id="retry-failed-btn" class="btn btn-ghost btn-sm hidden" type="button">Retry Failed</button>
+                <button id="clear-completed-btn" class="btn btn-ghost btn-sm" type="button">Clear Done</button>
+                <button id="cancel-all-btn" class="btn btn-danger btn-sm" type="button">Cancel All</button>
+              </div>
+            </div>
+            <div class="progress-track large-track">
+              <div id="global-progress-fill" class="progress-fill" style="width: 0%"></div>
+            </div>
+
+            <div class="queue-toolbar">
+              <div class="filter-tabs" role="tablist">
+                <button class="tab active" data-filter="all" type="button">All</button>
+                <button class="tab" data-filter="uploading" type="button">Active</button>
+                <button class="tab" data-filter="completed" type="button">Completed</button>
+                <button class="tab" data-filter="failed" type="button">Failed</button>
+              </div>
+              <input
+                id="queue-search-input"
+                class="search-input"
+                type="search"
+                placeholder="Filter queue..."
+              />
+            </div>
+
+            <div id="queue-list" class="queue-list"></div>
+            <div id="queue-overflow-note" class="overflow-note hidden"></div>
+          </div>
+        </section>
+
+        <!-- Batch Links Card -->
+        <section class="card links-card">
+          <div class="card-header">
+            <div>
+              <h2>Uploaded Links (<span id="session-links-count">0</span>)</h2>
+              <p class="muted">One-click copy all links from this upload batch</p>
+            </div>
+            <div class="links-controls">
+              <select id="link-format-select" aria-label="Link output format">
+                <option value="urls">Plain URLs (1 per line)</option>
+                <option value="markdown">Markdown Links</option>
+                <option value="html-a">HTML &lt;a&gt; Tags</option>
+                <option value="html-img">HTML &lt;img&gt; Tags</option>
+                <option value="json">JSON</option>
+                <option value="csv">CSV</option>
+              </select>
+              <button id="copy-all-session-btn" class="btn btn-primary btn-sm" type="button" disabled>
+                Copy All Links
+              </button>
+              <button id="download-links-btn" class="btn btn-ghost btn-sm" type="button" disabled>
+                Export
+              </button>
+              <button id="clear-session-links-btn" class="btn btn-ghost btn-sm" type="button" disabled>
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <div class="link-base-bar">
+            <label class="link-base-label" for="quick-base-url-input">Public Link Domain:</label>
+            <input
+              id="quick-base-url-input"
+              type="url"
+              placeholder="https://pub-xxxx.r2.dev (or Worker /files/ URL)"
+            />
+            <button id="reset-base-url-btn" class="btn btn-ghost btn-sm" type="button" title="Use Worker default PUBLIC_BUCKET_URL">
+              Use Default
+            </button>
+          </div>
+
+          <div id="session-links-empty" class="empty-state">
+            Uploaded file links appear here automatically so you can copy all of them at once.
+          </div>
+
+          <div id="session-links-body" class="hidden">
+            <textarea
+              id="session-links-textarea"
+              class="links-textarea"
+              readonly
+              rows="5"
+              aria-label="Generated upload links"
+            ></textarea>
+            <div id="session-links-list" class="mini-links-list"></div>
+          </div>
+        </section>
+
+        <!-- Bucket Explorer Card -->
+        <section class="card explorer-card">
+          <div class="card-header">
+            <div>
+              <h2>Bucket Explorer</h2>
+              <p class="muted">Browse folders, copy folder/selected links, or manage stored files</p>
+            </div>
+            <div class="explorer-top-actions">
+              <button id="copy-folder-recursive-btn" class="btn btn-primary btn-sm" type="button">
+                Copy All Links Here
+              </button>
+              <button id="refresh-explorer-btn" class="btn btn-ghost btn-sm" type="button">
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          <div class="explorer-toolbar">
+            <nav id="breadcrumbs" class="breadcrumbs" aria-label="Folder breadcrumbs"></nav>
+            <div class="explorer-filters">
+              <input
+                id="explorer-search-input"
+                class="search-input"
+                type="search"
+                placeholder="Filter current view..."
+              />
+            </div>
+          </div>
+
+          <div id="selection-bar" class="selection-bar hidden">
+            <span id="selection-count">0 selected</span>
+            <div class="selection-actions">
+              <button id="copy-selected-btn" class="btn btn-primary btn-sm" type="button">
+                Copy Selected Links
+              </button>
+              <button id="delete-selected-btn" class="btn btn-danger btn-sm" type="button">
+                Delete Selected
+              </button>
+              <button id="clear-selection-btn" class="btn btn-ghost btn-sm" type="button">
+                Clear Selection
+              </button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="explorer-table">
+              <thead>
+                <tr>
+                  <th class="col-check">
+                    <input id="select-all-checkbox" type="checkbox" aria-label="Select all files" />
+                  </th>
+                  <th>Name / Key</th>
+                  <th class="col-size">Size</th>
+                  <th class="col-date">Uploaded</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="explorer-tbody">
+                <tr>
+                  <td colspan="5" class="table-empty">Loading bucket contents...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div id="explorer-pagination" class="pagination-bar hidden">
+            <span id="explorer-count-label" class="muted"></span>
+            <div class="pagination-btns">
+              <button id="load-more-btn" class="btn btn-ghost btn-sm" type="button">Load More</button>
+              <button id="load-all-btn" class="btn btn-ghost btn-sm" type="button">Load All</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Auth Modal -->
+    <div id="auth-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <div class="modal-card">
+        <h2 id="auth-modal-title">Access Token Required</h2>
+        <p class="muted">
+          This uploader is protected with <code>AUTH_TOKEN</code>. Enter your token to upload or manage files.
+        </p>
+        <form id="auth-form">
+          <input
+            id="auth-token-input"
+            type="password"
+            placeholder="Enter AUTH_TOKEN..."
+            autocomplete="current-password"
+            required
+          />
+          <p id="auth-error-msg" class="error-text hidden"></p>
+          <div class="modal-actions">
+            <button class="btn btn-primary" type="submit">Unlock</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <script type="module" src="/js/app.js"></script>
+  </body>
+</html>
